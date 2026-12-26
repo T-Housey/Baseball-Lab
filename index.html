@@ -1,0 +1,106 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Baseball Mechanics Lab</title>
+<style>
+body{font:16px/1.45 system-ui,sans-serif;max-width:760px;margin:auto;padding:16px;background:#f4f7f3;color:#14261b}
+h1,h2,h3{color:#1f5136;margin:18px 0 6px}h1{border-bottom:4px solid #a4492a}
+button,select,input{font:inherit;padding:8px;margin:3px 2px}button{font-weight:600}#pick{display:block;text-align:center;padding:18px;background:#1f5136;color:#fff;border-radius:8px;font-weight:600;cursor:pointer}
+#stage{position:relative;background:#000}video{display:block;width:100%}canvas{position:absolute;inset:0;width:100%;height:100%}
+#seek,progress{width:100%}.rep{border-left:4px solid #a4492a;padding-left:10px;margin:10px 0}
+@media(prefers-color-scheme:dark){body{background:#0f1c14;color:#e9f0e8}h1,h2,h3{color:#8fc9a3}}
+</style></head><body>
+<h1>Baseball Mechanics Lab</h1>
+<select id="skill"><option value="hit">Hitting (full at-bat)</option><option value="catch">Catching (full session)</option><option value="pitch">Pitching</option><option value="throw">Fielder throw</option><option value="field">Fielding footwork</option><option value="run">Baserunning</option></select>
+<select id="hand"><option value="R">Right-handed (throws or bats)</option><option value="L">Left-handed</option></select>
+<select id="slow"><option value="1">Normal speed</option><option value="2">2x slow motion</option><option value="4">4x slow motion</option><option value="8">8x slow motion</option></select>
+<p><label for="file" id="pick" tabindex="0">Choose from photo library</label><input type="file" id="file" accept="video/*" hidden></p>
+<div id="stage"><video id="v" playsinline muted preload="auto"></video><canvas id="c"></canvas></div>
+<input type="range" id="seek" min="0" step="0.001" value="0">
+<div><button id="play">Play / pause</button><button id="back">Back 1 frame</button><button id="fwd">Forward 1 frame</button></div>
+<div><button id="scan">Find and analyze all reps</button><button id="add">Add rep here</button><button id="stop">Stop</button></div>
+<progress id="bar" value="0" max="1"></progress><p id="status">Pick the skill and video speed, then choose a video. Analysis starts by itself. Any angle works; keep the whole body in frame.</p>
+<div id="report"></div>
+<h2>Ball, bat and timing</h2>
+<div><button data-m="launch">Launch angle (2 taps)</button><button data-m="barrel">Trace barrel</button><button id="timer">Start / stop timer</button><button id="clear">Clear</button></div>
+<p id="res">Side view only for angles. Tap the ball twice after contact, or tap the barrel end frame by frame.</p>
+<button id="save">Save report</button>
+<script type="module">
+const $=i=>document.getElementById(i),v=$('v'),c=$('c'),x=c.getContext('2d'),CDN='https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14';
+let lm,busy=false,halt=false,reps=[],frames=[],mode='',pts=[],t0=null,clock=0;
+const D={
+head:['Head drifts','Keep your eyes level and quiet','Balance-beam or line reps: 3×8, freeze the finish 2 seconds'],
+knee:['Front leg stays soft','Land, then firm up the front side','Step-back drill into a braced front leg: 3×8'],
+low:['Hands load low','Hands near the back shoulder','High tee with load-and-hold: 3×10'],
+cast:['Hands cast away from the body','Knob to the ball, stay inside it','Inside-tee and fence drill: 3×10'],
+elbow:['Throwing elbow is low at release','Get the arm up on time with the stride','Rocker throws, then one-knee throws: 2×10 at easy effort'],
+stride:['Stride is short','Ride the back leg toward the target','Towel drill to a distance marker: 3×8'],
+drift:['Glove moves too much after the catch','Beat the ball to the spot and stick it','Soft-toss framing, hold each catch 2 seconds: 3×10'],
+high:['Hips stay high','Sit the hips down, chest over knees','Hip-down ground balls or block-and-recover: 3×10']};
+const N={hit:'Swing',take:'Take or load',pop:'Throw',frame:'Receive / framing',block:'Block'},TYPES={hit:['hit','take'],catch:['frame','pop','block']};
+const KEEP={catch:'Receive, block and throw circuit: 3×5 each',hit:'Tee work at three contact points: 3×10',pitch:'Balance-and-go deliveries: 2×10',throw:'Crow-hop long toss with a target: 2×10',pop:'Dry exchange and footwork: 3×10',frame:'Short-distance receiving: 3×10',block:'Tennis-ball blocking: 3×8',field:'Short hops and footwork funnel: 3×10',run:'First-step and lead reaction starts: 3×6'};
+async function load(){if(lm)return;$('status').textContent='Loading body tracker (internet needed)…';const M=await import(CDN+'/vision_bundle.mjs');lm=await M.PoseLandmarker.createFromOptions(await M.FilesetResolver.forVisionTasks(CDN+'/wasm'),{baseOptions:{modelAssetPath:'https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_full/float16/1/pose_landmarker_full.task'},runningMode:'VIDEO',numPoses:1})}
+const seekTo=t=>new Promise(r=>{if(Math.abs(v.currentTime-t)<.001)return r();const d=()=>{clearTimeout(o);v.removeEventListener('seeked',d);r()},o=setTimeout(d,3000);v.addEventListener('seeked',d);v.currentTime=t});
+async function pose(t){await seekTo(t);const o=lm.detectForVideo(v,clock+=33),p=o.landmarks[0];return p&&{t,w:o.worldLandmarks[0],p:p.map(q=>({x:q.x*v.videoWidth,y:q.y*v.videoHeight,s:q.visibility}))}}
+const dist=(a,b)=>Math.hypot(a.x-b.x,a.y-b.y),mid=(a,b)=>({x:(a.x+b.x)/2,y:(a.y+b.y)/2});
+const ang=(a,b,d)=>{let r=Math.abs(Math.atan2(a.y-b.y,a.x-b.x)-Math.atan2(d.y-b.y,d.x-b.x))*180/Math.PI;return r>180?360-r:r};
+const mid3=(a,b)=>({x:(a.x+b.x)/2,y:(a.y+b.y)/2,z:(a.z+b.z)/2}),d3=(a,b)=>Math.hypot(a.x-b.x,a.y-b.y,a.z-b.z),ang3=(a,b,c)=>{const u=[a.x-b.x,a.y-b.y,a.z-b.z],w=[c.x-b.x,c.y-b.y,c.z-b.z];return Math.acos(Math.max(-1,Math.min(1,(u[0]*w[0]+u[1]*w[1]+u[2]*w[2])/(Math.hypot(...u)*Math.hypot(...w)||1))))*180/Math.PI};
+const torso=p=>dist(mid(p[11],p[12]),mid(p[23],p[24]))||1;
+function speed(a,b){if(!a||!b||b.t-a.t>.3)return 0;return Math.max(dist(a.p[15],b.p[15]),dist(a.p[16],b.p[16]))/torso(b.p)/(b.t-a.t)*+$('slow').value}
+async function analyze(at,forced){const S=+$('slow').value,f=[];
+for(let t=Math.max(0,at-1.2*S);t<=Math.min(v.duration-.02,at+.6*S)&&!halt;t+=Math.max(1/30,S/30)){const q=await pose(t);if(q)f.push(q)}
+if(f.length<6)return;let k=1;for(let i=2;i<f.length;i++)if(speed(f[i-1],f[i])>speed(f[k-1],f[k]))k=i;
+const mode=$('skill').value,R=$('hand').value=='R',A=f[0].p,K=f[k].p,T=torso(K);
+const lead=R?[11,13,15,23,25,27]:[12,14,16,24,26,28],arm=R?[12,14,16]:[11,13,15],glove=R?15:16,bad=[],nums=[];
+const pk=speed(f[k-1],f[k]);let sk=forced||mode;
+if(!forced&&mode=='hit')sk=pk>=8?'hit':'take';
+if(!forced&&mode=='catch'){const up=f.slice(Math.max(0,k-6),k+5).some(q=>q.p[arm[2]].y<q.p[arm[0]].y),drop=(Math.max(...f.slice(k-1).map(q=>mid(q.p[23],q.p[24]).y))-mid(A[23],A[24]).y)/T;sk=up&&pk>5?'pop':drop>.35?'block':'frame'}
+const W=f[k].w,T3=d3(mid3(W[11],W[12]),mid3(W[23],W[24]))||1;
+const stride=['hit','take','pitch','pop'].includes(sk)||mode=='throw';
+const spread=stride?Math.max(...f.map(q=>Math.abs(q.p[27].x-q.p[28].x)/torso(q.p))):Math.abs(A[11].x-A[12].x)/torso(A);
+const view=stride?(spread>1.2?'side':spread<.6?'end-on':'angled'):(spread<.35?'side':spread>.65?'front or rear':'angled'),slack=view=='side'?0:10;
+const head=dist(A[0],K[0])/T,knee=ang3(W[lead[3]],W[lead[4]],W[lead[5]]);
+nums.push(`camera angle: ${view}${slack?' (angles estimated in 3D, flagged more cautiously)':''}`);
+nums.push(`head moved ${(head*100).toFixed(0)}% of torso length`);
+if(['hit','take','frame'].includes(sk)&&head>(sk=='hit'?.35:.25)+slack/100)bad.push('head');
+if(['hit','pitch','throw','pop'].includes(sk)){nums.push(`front knee ${knee.toFixed(0)}°`);if(knee<140-slack)bad.push('knee')}
+if(sk=='hit'){const L=f[Math.max(0,k-8)].p;if(L[lead[2]].y>L[lead[0]].y+.35*T)bad.push('low');const M=f[Math.max(0,k-3)].p;const Q=f[Math.max(0,k-3)].w;if(ang3(Q[lead[0]],Q[lead[1]],Q[lead[2]])>165+slack/2&&d3(Q[lead[2]],mid3(Q[11],Q[12]))>.9*T3)bad.push('cast')}
+if(['pitch','throw','pop'].includes(sk)){if(K[arm[1]].y>K[arm[0]].y+.2*T)bad.push('elbow')}
+if(sk=='pitch'){const s=Math.max(...f.map(q=>d3(q.w[27],q.w[28])))/T3;nums.push(`stride ${s.toFixed(1)} torso lengths`);if(s<2-slack/50)bad.push('stride')}
+if(sk=='frame'){const j=Math.min(f.length-1,k+2),e=f[Math.min(f.length-1,j+8)].p,d=dist(f[j].p[glove],e[glove])/T;nums.push(`glove drift ${(d*100).toFixed(0)}%`);if(d>.3)bad.push('drift')}
+if(['block','field'].includes(sk)){const low=Math.min(...f.map(q=>ang3(q.w[lead[3]],q.w[lead[4]],q.w[lead[5]])));nums.push(`lowest knee bend ${low.toFixed(0)}°`);if(low>130+slack)bad.push('high')}
+const seen=lead.reduce((s,i)=>s+K[i].s,0)/6;
+const t=f[k].t;if(!forced&&reps.some(q=>Math.abs(q.t-t)<.5*S))return;
+reps.push({at,t,type:sk,bad,nums,weak:seen<.6});reps.sort((a,b)=>a.t-b.t);frames.push(...f);frames.sort((a,b)=>a.t-b.t)}
+const card=b=>`<p><b>${D[b][0]}.</b> Cue: ${D[b][1]}.<br>Drill: ${D[b][2]}</p>`;
+function render(){const n={};reps.forEach(r=>r.bad.forEach(b=>n[b]=(n[b]||0)+1));
+const top=Object.keys(n).sort((a,b)=>n[b]-n[a]).slice(0,3);
+$('report').innerHTML=reps.length?`<h2>${reps.length} rep${reps.length>1?'s':''}: work on these</h2>`+(top.map(b=>`<h3>Seen in ${n[b]} of ${reps.length}</h3>`+card(b)).join('')||`<p>No checks were flagged. That isn’t proof of perfect mechanics. Keep sharp with: ${KEEP[$('skill').value]}</p>`)+'<h2>Each rep</h2>'+reps.map((r,i)=>`<div class="rep"><button data-t="${r.t}">${N[r.type]||'Rep'} ${i+1} at ${r.t.toFixed(1)} s</button>${TYPES[$('skill').value]?` <select data-i="${i}">${TYPES[$('skill').value].map(k=>`<option value="${k}"${k==r.type?' selected':''}>${N[k]}</option>`).join('')}</select>`:''} <button data-del="${i}">Remove</button><br>${r.nums.join(', ')}${r.weak?'<br>Body partly hidden: treat with caution.':''}<br>${r.bad.map(b=>D[b][0]).join(', ')||'Nothing flagged'}</div>`).join(''):''}
+$('report').onchange=e=>{const i=e.target.dataset.i;if(i==null||busy)return;const k=e.target.value;run(async()=>{const[o]=reps.splice(+i,1);await analyze(o.at,k)})};
+$('report').onclick=e=>{const d=e.target.dataset.del;if(d!=null&&!busy){reps.splice(+d,1);return render()}const t=e.target.dataset.t;if(t&&!busy){v.pause();v.currentTime=+t;v.scrollIntoView()}};
+async function run(job){if(busy||!v.videoWidth)return;busy=true;halt=false;v.pause();try{await load();await job();render();$('status').textContent=`${halt?'Stopped':'Done'}. ${reps.length} plays found.`}catch(e){console.error(e);$('status').textContent='Could not analyze. Check your internet connection and try Chrome or Safari.'}busy=false}
+$('pick').onkeydown=e=>{if(e.key=='Enter')$('file').click()};
+v.onloadeddata=()=>$('scan').click();
+$('scan').onclick=()=>run(async()=>{reps=[];frames=[];const S=+$('slow').value,sp=[];let prev;
+for(let t=0;t<v.duration&&!halt;t+=S/15){const q=await pose(t);if(q){sp.push({t,s:speed(prev,q)});prev=q}$('bar').value=t/v.duration;$('status').textContent=`Scanning ${Math.round(100*t/v.duration)}%. Keep this tab open.`}
+const whole=!!TYPES[$('skill').value],peaks=[];for(const q of [...sp].sort((a,b)=>b.s-a.s)){if(q.s<(whole?1.5:5))break;if(peaks.every(p=>Math.abs(p-q.t)>(whole?1.5:2.5)*S))peaks.push(q.t)}
+peaks.sort((a,b)=>a-b);for(const[i,p]of peaks.entries()){if(halt)break;$('status').textContent=`Analyzing rep ${i+1} of ${peaks.length}…`;$('bar').value=(i+1)/peaks.length;await analyze(p)}});
+$('add').onclick=()=>{const t=v.currentTime;run(()=>analyze(t))};
+$('stop').onclick=()=>halt=true;
+function draw(){x.clearRect(0,0,c.width,c.height);const w=Math.max(2,c.width/300);x.lineWidth=w;x.strokeStyle='#ffd23f';
+const f=frames.find(q=>Math.abs(q.t-v.currentTime)<.04*+$('slow').value);
+if(f)for(const[a,b]of[[11,12],[11,13],[13,15],[12,14],[14,16],[11,23],[12,24],[23,24],[23,25],[25,27],[24,26],[26,28]]){x.beginPath();x.moveTo(f.p[a].x,f.p[a].y);x.lineTo(f.p[b].x,f.p[b].y);x.stroke()}
+x.strokeStyle=x.fillStyle='#ff5a36';x.beginPath();pts.forEach((p,i)=>i?x.lineTo(p.x,p.y):x.moveTo(p.x,p.y));x.stroke();pts.forEach(p=>x.fillRect(p.x-w,p.y-w,w*2,w*2))}
+$('skill').onchange=()=>{if(!busy){reps=[];frames=[];render()}};
+$('file').onchange=e=>{const f=e.target.files[0];if(!f||busy)return;v.src=URL.createObjectURL(f);reps=[];frames=[];pts=[];t0=null;render()};
+v.onloadedmetadata=()=>{c.width=v.videoWidth;c.height=v.videoHeight;$('seek').max=v.duration};
+v.onseeked=v.ontimeupdate=()=>{$('seek').value=v.currentTime;draw()};
+$('seek').oninput=e=>{if(!busy)v.currentTime=+e.target.value};
+$('play').onclick=()=>{if(!busy)v.paused?v.play():v.pause()};
+const step=d=>{if(!busy){v.pause();v.currentTime+=d/30}};$('back').onclick=()=>step(-1);$('fwd').onclick=()=>step(1);
+document.querySelectorAll('[data-m]').forEach(b=>b.onclick=()=>{mode=b.dataset.m;pts=[];v.pause();draw()});
+$('clear').onclick=()=>{pts=[];mode='';t0=null;draw()};
+const deg=(a,b)=>Math.atan2(a.y-b.y,Math.abs(b.x-a.x))*180/Math.PI;
+c.onclick=e=>{if(!mode||busy)return;const r=c.getBoundingClientRect();if(mode=='launch'&&pts.length>1)pts=[];pts.push({x:(e.clientX-r.left)*c.width/r.width,y:(e.clientY-r.top)*c.height/r.height});draw();
+if(mode=='launch'&&pts.length==2)$('res').textContent=`Launch angle about ${deg(...pts).toFixed(0)}°`;
+if(mode=='barrel'){let on=0,all=0;for(let i=1;i<pts.length;i++){const L=dist(pts[i-1],pts[i]);all+=L;if(Math.abs(deg(pts[i-1],pts[i])-6)<=10)on+=L}if(all)$('res').textContent=`On-plane estimate ${(100*on/all).toFixed(0)}% (path within 10° of an assumed 6° upward plane)`;step(1)}};
+$('timer').onclick=()=>{if(t0==null){t0=v.currentTime;$('res').textContent='Timer started. Move to the end point and tap again.'}else{$('res').textContent=`Time: ${(Math.abs(v.currentTime-t0)/+$('slow').value).toFixed(2)} s`;t0=null}};
+$('save').onclick=()=>{const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([$('report').innerText+'\n'+$('res').textContent],{type:'text/plain'}));a.download='mechanics-report.txt';a.click()};
+</script></body></html>
